@@ -2,7 +2,7 @@
 // @name         Wakayama University Moodle Download Manager
 // @namespace    https://github.com/nsubaru11/userscripts
 // @version      1.1.0
-// @description  和歌山大学の Moodle でファイルの一括ダウンロード（ZIP・フォルダ保存）とフォルダのZIP保存を追加します。
+// @description  和歌山大学の moodle でファイル一括ダウンロード機能を拡張します。
 // @author       nsubaru11
 // @license      MIT
 // @homepageURL  https://github.com/nsubaru11/userscripts/tree/main
@@ -178,7 +178,6 @@
         .bd-mode-label {
             display: flex;
             align-items: center;
-            justify-content: space-between;
             gap: 8px;
             margin-bottom: 10px;
             font-size: 0.85rem;
@@ -187,8 +186,6 @@
         .bd-mode-select {
             flex: 1;
             padding: 4px;
-            border: 1px solid #ccc;
-            border-radius: 4px;
             font-size: 0.85rem;
         }
 
@@ -196,35 +193,6 @@
             font-size: 0.8rem;
             color: #666;
             margin-top: 5px;
-        }
-
-        /* Moodleのフォルダページ用ZIPダウンロードパネル */
-        #bd-folder-zip-panel {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            margin: 16px 0;
-            padding: 14px;
-            border: 1px solid #ddd;
-            border-radius: 8px;
-            background: #f8f9fa;
-        }
-        #bd-folder-zip-button {
-            padding: 10px 16px;
-            border: none;
-            border-radius: 4px;
-            background-color: #0f6cbf;
-            color: #fff;
-            cursor: pointer;
-            font-weight: bold;
-        }
-        #bd-folder-zip-button:disabled {
-            background-color: #ccc;
-            cursor: not-allowed;
-        }
-        #bd-folder-zip-status {
-            color: #555;
-            font-size: 0.9rem;
         }
     `;
 	document.head.appendChild(style);
@@ -238,10 +206,44 @@
 	let fileResources = [];
 	let isDownloading = false;
 
-	// 大学サーバーへの負荷を抑えるため、同時取得数は3件まで
-	const FETCH_CONCURRENCY = 3;
+	// ダウンロード処理
+	const downloadFiles = (selectedFiles) => {
+		if (selectedFiles.length === 0) return;
 
+		if (!confirm(`${selectedFiles.length} 個のファイルをダウンロードします。\n\n※「ポップアップブロック」が表示された場合は許可してください。`)) {
+			return;
+		}
+
+		let delay = 0;
+		const statusEl = document.getElementById('bd-status-msg');
+
+		selectedFiles.forEach((file, index) => {
+			setTimeout(() => {
+				const downloadUrl = file.url.includes('?') ? `${file.url}&redirect=1` : `${file.url}?redirect=1`;
+
+				const link = document.createElement('a');
+				link.href = downloadUrl;
+				link.download = '';
+				link.target = '_blank';
+				link.style.display = 'none';
+				document.body.appendChild(link);
+				link.click();
+
+				setTimeout(() => document.body.removeChild(link), 1000);
+
+				if (statusEl) statusEl.textContent = `${index + 1} / ${selectedFiles.length} を処理中...`;
+
+				if (index === selectedFiles.length - 1) {
+					setTimeout(() => { if (statusEl) statusEl.textContent = '完了しました'; }, 1000);
+				}
+			}, delay);
+			delay += 1000;
+		});
+	};
+
+	// ------------------------------------------
 	// 保存方法: zip（ZIPにまとめる）/ directory（フォルダに直接保存）/ individual（1件ずつ）
+	// ------------------------------------------
 	const DOWNLOAD_MODE_KEY = 'bd-download-mode';
 	const canSaveToDirectory = typeof window.showDirectoryPicker === 'function';
 
@@ -264,7 +266,8 @@
 		}
 	};
 
-	const withRedirect = (url) => url.includes('?') ? `${url}&redirect=1` : `${url}?redirect=1`;
+	const sanitizeFileName = (value) =>
+		value.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim();
 
 	const decodeUrlPart = (value) => {
 		try {
@@ -274,34 +277,12 @@
 		}
 	};
 
-	const sanitizeFileName = (value) =>
-		value.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim();
-
-	const getPageTitle = (fallback) =>
-		sanitizeFileName(document.querySelector('h1')?.textContent?.trim() || '') || fallback;
-
 	// 「name.ext」→「name_2.ext」のように連番を付ける
-	const withNumberSuffix = (path, number) => {
-		const slash = path.lastIndexOf('/');
-		const directory = slash >= 0 ? path.slice(0, slash + 1) : '';
-		const filename = slash >= 0 ? path.slice(slash + 1) : path;
-		const dot = filename.lastIndexOf('.');
-		const base = dot > 0 ? filename.slice(0, dot) : filename;
-		const extension = dot > 0 ? filename.slice(dot) : '';
-		return `${directory}${base}_${number}${extension}`;
-	};
-
-	const makeUniqueZipPath = (path, usedPaths) => {
-		let candidate = path;
-		let number = 2;
-
-		while (usedPaths.has(candidate)) {
-			candidate = withNumberSuffix(path, number);
-			number++;
-		}
-
-		usedPaths.add(candidate);
-		return candidate;
+	const withNumberSuffix = (name, number) => {
+		const dot = name.lastIndexOf('.');
+		return dot > 0
+			? `${name.slice(0, dot)}_${number}${name.slice(dot)}`
+			: `${name}_${number}`;
 	};
 
 	// レスポンスから保存用のファイル名を決める（Content-Disposition → URL末尾の順）
@@ -317,183 +298,105 @@
 		return sanitizeFileName(decodeUrlPart(lastSegment));
 	};
 
-	// ファイル本体を取得する。ログイン画面などファイル以外へ転送された場合は失敗扱い
-	const fetchFileBlob = async (url) => {
-		const response = await fetch(url, {credentials: 'same-origin'});
-
-		if (!response.ok) {
-			throw new Error(`HTTP ${response.status}`);
-		}
-		if (!response.url.includes('/pluginfile.php/')) {
-			throw new Error('ファイル以外のページに転送されました');
-		}
-
-		return {
-			blob: await response.blob(),
-			fileName: getFileNameFromResponse(response)
-		};
-	};
-
-	// 同時実行数を制限しながら全件を処理する
-	const runWithConcurrency = async (items, task) => {
-		let nextIndex = 0;
-		const worker = async () => {
-			while (nextIndex < items.length) {
-				const index = nextIndex++;
-				await task(items[index], index);
-			}
-		};
-
-		await Promise.all(
-			Array.from({length: Math.min(FETCH_CONCURRENCY, items.length)}, () => worker())
-		);
-	};
-
-	const saveBlob = (blob, fileName) => {
-		const downloadUrl = URL.createObjectURL(blob);
-		const downloadLink = document.createElement('a');
-		downloadLink.href = downloadUrl;
-		downloadLink.download = fileName;
-		document.body.appendChild(downloadLink);
-		downloadLink.click();
-		downloadLink.remove();
-		setTimeout(() => URL.revokeObjectURL(downloadUrl), 60000);
-	};
-
 	/**
-	 * 複数ファイルを取得し、1つのZIPとして保存する。
-	 * items: { url, path?, name } の配列。path があればZIP内のパスとして優先する。
+	 * 選択ファイルを fetch で取得し、save(blob, fileName) に渡す。
+	 * 大学サーバーへの負荷を抑えるため、同時取得数は3件まで。
 	 */
-	const saveFilesAsZip = async (items, zipName, setStatus) => {
-		const zip = new JSZip();
-		const usedPaths = new Set();
+	const fetchSelectedFiles = async (selectedFiles, save, setStatus) => {
 		const failures = [];
+		let nextIndex = 0;
 		let completed = 0;
 
-		await runWithConcurrency(items, async (item) => {
-			try {
-				const {blob, fileName} = await fetchFileBlob(item.url);
-				const path = makeUniqueZipPath(item.path || fileName || item.name, usedPaths);
-				zip.file(path, blob);
-			} catch (error) {
-				console.error('ファイル取得失敗:', item.url, error);
-				failures.push(item.path || item.name);
-			} finally {
-				completed++;
-				setStatus(`取得中: ${completed} / ${items.length}`);
-			}
-		});
+		const worker = async () => {
+			while (nextIndex < selectedFiles.length) {
+				const file = selectedFiles[nextIndex++];
+				const url = file.url.includes('?') ? `${file.url}&redirect=1` : `${file.url}?redirect=1`;
 
-		const succeeded = items.length - failures.length;
-		if (succeeded === 0) {
+				try {
+					const response = await fetch(url, {credentials: 'same-origin'});
+					// ログイン画面などファイル以外に転送された場合は失敗扱い
+					if (!response.ok || !response.url.includes('/pluginfile.php/')) {
+						throw new Error(`HTTP ${response.status}`);
+					}
+					const fileName = getFileNameFromResponse(response) || sanitizeFileName(file.name) || 'file';
+					await save(await response.blob(), fileName);
+				} catch (error) {
+					console.error('ファイル取得失敗:', file.url, error);
+					failures.push(file.name);
+				} finally {
+					completed++;
+					setStatus(`取得中: ${completed} / ${selectedFiles.length}`);
+				}
+			}
+		};
+
+		await Promise.all(Array.from({length: Math.min(3, selectedFiles.length)}, () => worker()));
+
+		if (failures.length === selectedFiles.length) {
 			throw new Error('すべてのファイル取得に失敗しました。');
 		}
-
-		setStatus('ZIPを作成中...');
-		const blob = await zip.generateAsync({
-			type: 'blob',
-			compression: 'STORE'
-		});
-		saveBlob(blob, zipName);
-
-		return {succeeded, failures};
+		return failures;
 	};
 
-	// 同名ファイルがあれば上書きせず「_2」などを付けた名前を予約する
-	const reserveFileName = async (dirHandle, name, usedNames) => {
-		let number = 1;
+	// 全ファイルを1つのZIPにまとめ、ダウンロードを1回だけ起動する
+	const downloadAsZip = async (selectedFiles, setStatus) => {
+		const zip = new JSZip();
+		const usedNames = new Set();
 
-		while (true) {
-			const candidate = number === 1 ? name : withNumberSuffix(name, number);
-			number++;
-			if (usedNames.has(candidate)) continue;
-
-			// 並列処理中の他ワーカーと衝突しないよう、存在確認の前に予約する
-			usedNames.add(candidate);
-			try {
-				await dirHandle.getFileHandle(candidate);
-			} catch (error) {
-				if (error.name === 'NotFoundError') return candidate;
-				throw error;
+		const failures = await fetchSelectedFiles(selectedFiles, (blob, fileName) => {
+			let name = fileName;
+			for (let number = 2; usedNames.has(name); number++) {
+				name = withNumberSuffix(fileName, number);
 			}
-		}
+			usedNames.add(name);
+			zip.file(name, blob);
+		}, setStatus);
+
+		setStatus('ZIPを作成中...');
+		const blob = await zip.generateAsync({type: 'blob', compression: 'STORE'});
+
+		const pageTitle = sanitizeFileName(document.querySelector('h1')?.textContent?.trim() || '') || 'moodle-files';
+		const downloadUrl = URL.createObjectURL(blob);
+		const link = document.createElement('a');
+		link.href = downloadUrl;
+		link.download = `${pageTitle}.zip`;
+		document.body.appendChild(link);
+		link.click();
+		link.remove();
+		setTimeout(() => URL.revokeObjectURL(downloadUrl), 60000);
+
+		return failures;
 	};
 
 	// File System Access API で、選択したフォルダへ直接書き込む（Chrome / Edge）
-	const saveFilesToDirectory = async (items, dirHandle, setStatus) => {
+	const downloadToDirectory = async (selectedFiles, dirHandle, setStatus) => {
 		const usedNames = new Set();
-		const failures = [];
-		let completed = 0;
 
-		await runWithConcurrency(items, async (item) => {
-			try {
-				const {blob, fileName} = await fetchFileBlob(item.url);
-				const name = await reserveFileName(dirHandle, fileName || item.name, usedNames);
-				const fileHandle = await dirHandle.getFileHandle(name, {create: true});
-				const writable = await fileHandle.createWritable();
-				await writable.write(blob);
-				await writable.close();
-			} catch (error) {
-				console.error('ファイル保存失敗:', item.url, error);
-				failures.push(item.name);
-			} finally {
-				completed++;
-				setStatus(`保存中: ${completed} / ${items.length}`);
-			}
-		});
-
-		const succeeded = items.length - failures.length;
-		if (succeeded === 0) {
-			throw new Error('すべてのファイル保存に失敗しました。');
-		}
-
-		return {succeeded, failures};
-	};
-
-	const reportResult = ({succeeded, failures}, setStatus) => {
-		setStatus(failures.length > 0
-			? `完了（成功 ${succeeded} 件・失敗 ${failures.length} 件）`
-			: `${succeeded} 件の保存が完了しました`);
-
-		if (failures.length > 0) {
-			alert(`次のファイルは取得できませんでした。\n\n${failures.join('\n')}`);
-		}
-	};
-
-	// 1件ずつブラウザのダウンロードを起動する（従来の方式）
-	const downloadFiles = (selectedFiles) => {
-		if (selectedFiles.length === 0) return;
-
-		if (!confirm(`${selectedFiles.length} 個のファイルをダウンロードします。\n\n※「ポップアップブロック」が表示された場合は許可してください。`)) {
-			return;
-		}
-
-		let delay = 0;
-		const statusEl = document.getElementById('bd-status-msg');
-
-		selectedFiles.forEach((file, index) => {
-			setTimeout(() => {
-				const link = document.createElement('a');
-				link.href = withRedirect(file.url);
-				link.download = '';
-				link.target = '_blank';
-				link.style.display = 'none';
-				document.body.appendChild(link);
-				link.click();
-
-				setTimeout(() => document.body.removeChild(link), 1000);
-
-				if (statusEl) statusEl.textContent = `${index + 1} / ${selectedFiles.length} を処理中...`;
-
-				if (index === selectedFiles.length - 1) {
-					setTimeout(() => { if (statusEl) statusEl.textContent = '完了しました'; }, 1000);
+		// 同名ファイルがあれば上書きせず「_2」などを付ける
+		const reserveName = async (fileName) => {
+			for (let number = 1; ; number++) {
+				const name = number === 1 ? fileName : withNumberSuffix(fileName, number);
+				if (usedNames.has(name)) continue;
+				// 並列処理中の他ワーカーと衝突しないよう、存在確認の前に予約する
+				usedNames.add(name);
+				try {
+					await dirHandle.getFileHandle(name);
+				} catch (error) {
+					if (error.name === 'NotFoundError') return name;
+					throw error;
 				}
-			}, delay);
-			delay += 1000;
-		});
+			}
+		};
+
+		return fetchSelectedFiles(selectedFiles, async (blob, fileName) => {
+			const fileHandle = await dirHandle.getFileHandle(await reserveName(fileName), {create: true});
+			const writable = await fileHandle.createWritable();
+			await writable.write(blob);
+			await writable.close();
+		}, setStatus);
 	};
 
-	// 選択中のファイルを、選ばれた保存方法でダウンロードする
+	// 選ばれた保存方法でダウンロードする
 	const downloadSelectedFiles = async (selectedFiles) => {
 		if (selectedFiles.length === 0 || isDownloading) return;
 
@@ -522,19 +425,21 @@
 			return;
 		}
 
-		const items = selectedFiles.map(file => ({
-			url: withRedirect(file.url),
-			name: sanitizeFileName(file.name) || 'file'
-		}));
-
 		isDownloading = true;
 		updateUI();
 
 		try {
-			const result = mode === 'directory'
-				? await saveFilesToDirectory(items, dirHandle, setStatus)
-				: await saveFilesAsZip(items, `${getPageTitle('moodle-files')}.zip`, setStatus);
-			reportResult(result, setStatus);
+			const failures = mode === 'directory'
+				? await downloadToDirectory(selectedFiles, dirHandle, setStatus)
+				: await downloadAsZip(selectedFiles, setStatus);
+			const succeeded = selectedFiles.length - failures.length;
+
+			setStatus(failures.length > 0
+				? `完了（成功 ${succeeded} 件・失敗 ${failures.length} 件）`
+				: `${succeeded} 件の保存が完了しました`);
+			if (failures.length > 0) {
+				alert(`次のファイルは取得できませんでした。\n\n${failures.join('\n')}`);
+			}
 		} catch (error) {
 			console.error('一括ダウンロード失敗:', error);
 			setStatus('処理に失敗しました');
@@ -542,102 +447,6 @@
 		} finally {
 			isDownloading = false;
 			updateUI();
-		}
-	};
-
-	// Moodleのフォルダリソース内にあるファイルリンクを取得
-	const getFolderFileLinks = () => {
-		const links = [...document.querySelectorAll('a[href]')].filter((link) => {
-			try {
-				const url = new URL(link.href, location.href);
-				return url.origin === location.origin
-					&& url.pathname.includes('/pluginfile.php/')
-					&& url.pathname.includes('/mod_folder/content/');
-			} catch {
-				return false;
-			}
-		});
-
-		return [...new Map(links.map(link => [link.href, link])).values()];
-	};
-
-	// pluginfile.phpのURLから、サブフォルダを含むZIP内のパスを復元
-	const getFolderZipPath = (link) => {
-		const url = new URL(link.href, location.href);
-		const remainder = url.pathname.split('/mod_folder/content/')[1] || '';
-		const parts = remainder
-			.split('/')
-			.slice(1) // 通常は先頭にitemidの「0」が入るため除外
-			.map(decodeUrlPart)
-			.map(sanitizeFileName)
-			.filter(part => part && part !== '.' && part !== '..');
-
-		if (parts.length > 0) {
-			return parts.join('/');
-		}
-
-		return sanitizeFileName(link.textContent.trim()) || 'file';
-	};
-
-	const downloadFolderAsZip = async (button, statusEl) => {
-		const links = getFolderFileLinks();
-		if (links.length === 0) {
-			alert('ダウンロードできるファイルが見つかりませんでした。');
-			return;
-		}
-
-		if (!confirm(`${links.length} 個のファイルをZIPにまとめて保存します。`)) {
-			return;
-		}
-
-		const setStatus = (text) => { statusEl.textContent = text; };
-		const items = links.map((link) => {
-			const path = getFolderZipPath(link);
-			return {url: link.href, path, name: path};
-		});
-
-		button.disabled = true;
-
-		try {
-			const result = await saveFilesAsZip(items, `${getPageTitle('moodle-folder')}.zip`, setStatus);
-			reportResult(result, setStatus);
-		} catch (error) {
-			console.error('ZIP作成失敗:', error);
-			setStatus('処理に失敗しました');
-			alert(`一括ZIP保存に失敗しました。\n${error.message}`);
-		} finally {
-			button.disabled = false;
-		}
-	};
-
-	const createFolderZipPanel = () => {
-		if (!location.pathname.includes('/mod/folder/view.php')) return;
-		if (document.getElementById('bd-folder-zip-panel')) return;
-
-		const links = getFolderFileLinks();
-		const panel = document.createElement('div');
-		panel.id = 'bd-folder-zip-panel';
-
-		const button = document.createElement('button');
-		button.id = 'bd-folder-zip-button';
-		button.type = 'button';
-		button.textContent = 'フォルダ内を一括ZIP保存';
-
-		const status = document.createElement('span');
-		status.id = 'bd-folder-zip-status';
-		status.textContent = `${links.length} 件のファイルを検出`;
-
-		panel.append(button, status);
-		button.addEventListener('click', () => downloadFolderAsZip(button, status));
-
-		const folderTree = document.querySelector(
-			'#folder_tree, .foldertree, [data-region="folder-tree"], .filemanager'
-		);
-
-		if (folderTree?.parentNode) {
-			folderTree.parentNode.insertBefore(panel, folderTree);
-		} else {
-			(document.querySelector('h1') || document.querySelector('#region-main'))?.after(panel);
 		}
 	};
 
@@ -850,7 +659,6 @@
 	const init = () => {
 		createSidebar();
 		scanAndInject();
-		createFolderZipPanel();
 	};
 
 	window.addEventListener('load', init);

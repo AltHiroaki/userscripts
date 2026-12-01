@@ -49,7 +49,7 @@ paiza のコード提出ページで、あらかじめ設定したプログラ�
 ### Wakayama University Moodle Download Manager
 
 和歌山大学の Moodle でファイルの一括ダウンロード機能を拡張します。
-選択したファイルは「ZIPにまとめる」「フォルダを選んで保存（Chrome / Edge）」「1件ずつダウンロード」から保存方法を選べます。フォルダページではフォルダ内のファイルをまとめてZIP保存できます。
+保存方法は「ZIPにまとめる」「フォルダを選んで保存（Chrome / Edge）」「1件ずつダウンロード」から選べます。
 
 - **[インストール](https://raw.githubusercontent.com/nsubaru11/userscripts/main/src/wakayama-u-moodle-download-manager.user.js)**
 
